@@ -19,6 +19,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, List, Optional
 
+from src.prompts import (
+    QWEN_INITIAL_PROMPT,
+    QWEN_FALLBACK_TEMPLATE,
+    TASK_CHOICE_PROMPT,
+    TASK_EXECUTION_PROMPT,
+    TASK_TYPES,
+    TASK_DESCRIPTIONS,
+    FALLBACK_PLAN,
+    CREATION_PROMPT,
+    HINT_PREFIX,
+    HINT_STRATEGY_PREFIX,
+)
+
 _MIN_QWEN_INTERVAL_SEC = 1.0
 _last_qwen_call_time = 0.0
 
@@ -29,6 +42,7 @@ ROOT_DIR = SCRIPT_DIR.parent
 DEFAULT_BUDGET = 50
 STATUS_FILE = ".hilda_status.json"
 PLAN_FILE = "PLANO_HILDA.md"
+QWEN_MD_FILE = "QWEN.md"
 TEMP_DIR_NAME = ".hilda_temp"
 
 
@@ -40,6 +54,7 @@ class HildaHooks:
     qwen_result: Optional[Callable[[str, str, int], None]] = None
     get_hint: Optional[Callable[[], Optional[str]]] = None
     budget_update: Optional[Callable[[int, int], None]] = None
+    task_type: Optional[Callable[[str], None]] = None  # HEAD: tipo de tarefa atual
 
 
 def _load_spec(path: Path) -> str:
@@ -134,6 +149,68 @@ def _qwen(
         return res
 
 
+def _emit_task_type(hooks: Optional[HildaHooks], task_type: str) -> None:
+    """Emite o tipo de tarefa atual para a TUI (HEAD)."""
+    if hooks and hooks.task_type:
+        hooks.task_type(task_type)
+
+
+def _generate_qwen_and_plan(
+    spec_text: str,
+    budget: int,
+    cwd: Path,
+    hooks: Optional[HildaHooks] = None,
+    plan_timeout_sec: int = 180,
+) -> tuple[str, str]:
+    """
+    Primeira chamada: gera QWEN.md e PLANO_HILDA.md.
+    Retorna (conteudo_plan, conteudo_qwen).
+    O Qwen é instruído a escrever os arquivos no workspace; lemos do disco após a chamada.
+    """
+    if not spec_text.strip():
+        plan = "# Plano de Tarefas\n\nNenhuma especificação fornecida."
+        qwen_md = QWEN_FALLBACK_TEMPLATE
+        qwen_path = cwd / QWEN_MD_FILE
+        qwen_path.write_text(qwen_md, encoding="utf-8")
+        plan_path = cwd / PLAN_FILE
+        plan_path.write_text(plan, encoding="utf-8")
+        return plan, qwen_md
+
+    prompt = QWEN_INITIAL_PROMPT.format(spec_text=spec_text[:14000])
+    _emit_task_type(hooks, "planejamento")
+    out, ret = _qwen(
+        prompt,
+        cwd=cwd,
+        timeout=plan_timeout_sec,
+        qwen_start_cb=hooks.qwen_start if hooks else None,
+        qwen_result_cb=hooks.qwen_result if hooks else None,
+    )
+
+    plan_path = cwd / PLAN_FILE
+    qwen_path = cwd / QWEN_MD_FILE
+
+    plan = _fallback_plan(spec_text, budget)
+    qwen_md = QWEN_FALLBACK_TEMPLATE
+
+    if plan_path.exists():
+        plan = plan_path.read_text(encoding="utf-8")[:15000]
+    elif ret == 0 and out.strip():
+        # Extrair plano da saída se Qwen não escreveu no disco
+        if "```" in out:
+            for part in out.split("```"):
+                if "PLANO" in part or "# " in part:
+                    plan = part.strip()[:15000]
+                    break
+        plan_path.write_text(plan, encoding="utf-8")
+
+    if qwen_path.exists():
+        qwen_md = qwen_path.read_text(encoding="utf-8")
+    else:
+        qwen_path.write_text(qwen_md, encoding="utf-8")
+
+    return plan, qwen_md
+
+
 def _generate_planning_guide(
     spec_text: str,
     budget: int,
@@ -141,58 +218,14 @@ def _generate_planning_guide(
     hooks: Optional[HildaHooks] = None,
     plan_timeout_sec: int = 180,
 ) -> str:
-    """Gera plano de tarefas genérico a partir das especificações."""
-    if not spec_text.strip():
-        return "# Plano de Tarefas\n\nNenhuma especificação fornecida."
-
-    prompt = f"""Gere um plano de implementação detalhado e estruturado, com tarefas numeradas e prioritárias,
-baseado nas especificações abaixo. Orçamento: {budget} iterações.
-
-Requisitos do plano:
-- Cada tarefa deve ter: nome, componente/arquivo alvo, prioridade (alta/média/baixa)
-- Formato: N. **Nome da tarefa** — `caminho/arquivo` (prioridade)
-- Indique dependências entre tarefas
-- Critérios de conclusão curtos
-- Gere APENAS o conteúdo markdown, sem blocos de código
-
-Especificações:
----
-{spec_text[:14000]}
----
-"""
-    out, ret = _qwen(
-        prompt, cwd=cwd, timeout=plan_timeout_sec,
-        qwen_start_cb=hooks.qwen_start if hooks else None,
-        qwen_result_cb=hooks.qwen_result if hooks else None,
-    )
-    if ret != 0 or not out.strip():
-        return _fallback_plan(spec_text, budget)
-
-    # Extrair markdown se qwen envolveu em bloco
-    if "```" in out:
-        for part in out.split("```"):
-            if part.strip().startswith("md"):
-                part = part.split("\n", 1)[-1] if "\n" in part else ""
-            if "# " in part:
-                return part.strip()[:15000]
-    return out.strip()[:15000]
+    """Gera plano de tarefas (legado). Usado como fallback interno."""
+    plan, _ = _generate_qwen_and_plan(spec_text, budget, cwd, hooks, plan_timeout_sec)
+    return plan
 
 
 def _fallback_plan(spec_text: str, budget: int) -> str:
     """Plano padrão (fallback)."""
-    return f"""# Plano de Tarefas (Fallback)
-
-> Baseado nas diretivas fornecidas.
-
-## Tarefas sugeridas
-1. **Criar estrutura** — `src/__init__.py`, `tests/__init__.py`, `docs/`
-2. **Implementar pipeline principal** — `src/main.py`
-3. **Implementar validação** — `src/validate.py`
-4. **Implementar testes** — `tests/test_main.py`
-5. **Documentar** — `docs/README.md`
-
-## Orçamento: {budget} iterações
-"""
+    return FALLBACK_PLAN.format(budget=budget)
 
 
 def _parse_plan_tasks(plan: str) -> List[dict]:
@@ -368,20 +401,26 @@ def run_hilda(
     if hooks and hooks.budget_update:
         hooks.budget_update(used_total, budget)
 
-    # 2. Plano: reutilizar se retomando e plano existe; senão gerar (NÃO consome orçamento — início)
+    # 2. Plano + QWEN.md: reutilizar se retomando; senão gerar (NÃO consome orçamento — início)
+    qwen_md_path = cwd / QWEN_MD_FILE
     if resuming and plan_path.exists() and not fresh:
         if hooks and hooks.log:
-            hooks.log("📋 Usando plano existente (PLANO_HILDA.md).")
+            hooks.log("📋 Usando plano existente (PLANO_HILDA.md) e QWEN.md.")
         plan = plan_path.read_text(encoding="utf-8")
+        qwen_md = qwen_md_path.read_text(encoding="utf-8") if qwen_md_path.exists() else QWEN_FALLBACK_TEMPLATE
+        status["qwen_md"] = qwen_md[:8000]
     else:
         if hooks and hooks.log:
-            hooks.log("📋 Gerando plano de implementação...")
-        plan = _generate_planning_guide(spec_text, budget, cwd, hooks, plan_timeout_sec=plan_timeout_sec)
+            hooks.log("📋 Gerando QWEN.md e plano de implementação...")
+        plan, qwen_md = _generate_qwen_and_plan(spec_text, budget, cwd, hooks, plan_timeout_sec=plan_timeout_sec)
         plan_path.write_text(plan, encoding="utf-8")
+        qwen_md_path.write_text(qwen_md, encoding="utf-8")
     status["phase"] = "planning"
+    status["qwen_md"] = qwen_md[:8000]  # guardar para prompts
     _save_status(status)
 
     # 3. Criar componentes (apenas o que não existe) — cada criação consome 1 orçamento
+    _emit_task_type(hooks, "criacao")
     tasks = _parse_plan_tasks(plan)
     if hooks and hooks.log:
         hooks.log("📋 Verificando componentes do plano...")
@@ -401,22 +440,16 @@ def run_hilda(
             continue
 
         desc = t.get("task", comp)
-        prompt = f"""Crie o arquivo/componente {comp} conforme o plano e as especificações abaixo.
-
-Descrição: {desc}
-Prioridade: {t.get('priority', 'media')}
-
-PLANO:
-{plan[:5000]}
-
-ESPECIFICAÇÕES:
-{spec_text[:10000]}
-
-Requisitos:
-- Python 3.10+
-- Código completo e funcional
-- Diretório de trabalho: {cwd}
-"""
+        qwen_ref = status.get("qwen_md", "")[:3000]
+        prompt = CREATION_PROMPT.format(
+            comp=comp,
+            desc=desc,
+            priority=t.get("priority", "media"),
+            qwen_ref=qwen_ref,
+            plan=plan[:5000],
+            spec_text=spec_text[:10000],
+            cwd=cwd,
+        )
         if hooks and hooks.log:
             hooks.log(f"Criando: {comp}")
         _, ret = _qwen(
@@ -444,108 +477,69 @@ Requisitos:
         hooks.log("🧪 Testes: OK" if ok else "🧪 Testes falharam")
     _save_status(status)
 
-    # 5. Loop iterativo: decisão + estratégia + trabalho (testes, análise, correções, features)
-    max_fix_attempts = 3
+    # 5. Loop iterativo: decisão + escolha de tipo de tarefa + execução com feedback
+    max_fix_attempts = min(budget_left, 20)  # mais iterações possíveis
+    last_execution_output = ""
+    current_task_type = "edicao"  # padrão inicial no loop de repair
+    timeline: List[str] = status.get("timeline", [])
+
     if not ok and budget_left > 0:
-        for attempt in range(min(budget_left, max_fix_attempts)):
+        for attempt in range(max_fix_attempts):
             ok, out = _run_tests(cwd)
             if ok:
                 status["last_validation"] = "ok"
                 break
 
-            # Dica primeiro: se o humano deu dica, ela faz force na estratégia e pula a query de decisão
+            # Dica primeiro: se o humano deu dica, ela faz force na estratégia
             hint = ""
             if hooks and hooks.get_hint:
                 h = hooks.get_hint()
                 if h and h.strip():
-                    hint = f"\n\n⚠️ OBRIGATÓRIO — Dica do humano (prioridade máxima, siga à risca):\n{h.strip()}\n"
+                    hint = HINT_PREFIX.format(text=h.strip()) + "\n"
                     if hooks and hooks.log:
                         hooks.log("📝 Usando dica do humano na próxima iteração.")
-                    # Dica vira estratégia prioritária (skip da query de decisão e da renovação via Qwen)
-                    status["repair_strategy_md"] = f"**Diretriz da dica do humano (prioridade):**\n\n{h.strip()}"
+                    status["repair_strategy_md"] = HINT_STRATEGY_PREFIX.format(text=h.strip())
                     _save_status(status)
 
-            # Query de decisão: apenas entre iterações (após tentativa 1+), e só se NÃO houve dica
+            # Escolha do tipo de tarefa (HEAD): Qwen decide o próximo tipo
             if budget_left > 0 and attempt >= 1 and not hint:
                 last_val = status.get("last_validation") or ""
                 strategy_so_far = status.get("repair_strategy_md") or "Nenhuma"
-                failed_count = len(status.get("failed", []))
-                # Saída dos testes mais longa para o agente ver o erro real (tipo, traceback)
-                test_excerpt = out[:1400].strip()
-                decision_prompt = f"""Você é um agente de decisão. Trabalhos anteriores (correções, testes, ajustes) não resolveram. Os testes ainda falham. Devemos mudar de estratégia?
-
-Contexto:
-{_status_context(status, budget)}
-- Iterações nesta sessão: {attempt} | Falhas totais: {failed_count}
-- Última validação: {last_val[:300]}{'...' if len(last_val) > 300 else ''}
-
-Saída dos testes:
----
-{test_excerpt}
----
-
-Estratégia usada até agora:
----
-{strategy_so_far[:1400]}{'...' if len(strategy_so_far) > 1400 else ''}
----
-
-Gerar NOVA estratégia (abordagem diferente) para a próxima iteração? Responda UMA linha: DECISÃO: SIM ou DECISÃO: NÃO"""
-
+                recent_tasks_str = ", ".join(timeline[-5:]) if timeline else "Nenhuma"
+                task_choice_prompt = TASK_CHOICE_PROMPT.format(
+                    context=_status_context(status, budget),
+                    recent_tasks=recent_tasks_str,
+                    last_feedback=f"Validação: {last_val[:500]}\n\nSaída testes:\n{out[:800]}\n\nÚltima execução:\n{last_execution_output[:400]}",
+                )
                 if hooks and hooks.log:
-                    hooks.log("❓ Consultando: renovar estratégia para próxima iteração?")
-                decision_out, decision_ret = _qwen(
-                    decision_prompt, cwd=cwd, timeout=min(60, qwen_timeout_sec),
+                    hooks.log("🎯 Qwen escolhendo próximo tipo de tarefa (HEAD)...")
+                choice_out, choice_ret = _qwen(
+                    task_choice_prompt,
+                    cwd=cwd,
+                    timeout=min(90, qwen_timeout_sec),
                     qwen_start_cb=hooks.qwen_start if hooks else None,
                     qwen_result_cb=hooks.qwen_result if hooks else None,
                 )
-                used_total += 1  # query de decisão consome orçamento
+                used_total += 1
                 budget_left -= 1
                 if hooks and hooks.budget_update:
                     hooks.budget_update(used_total, budget)
+                # Parse TAREFA: <tipo>
+                resp = (choice_out or "").strip().lower()
+                for tt in TASK_TYPES:
+                    if f"tarefa: {tt}" in resp or f"tarefa:{tt}" in resp:
+                        current_task_type = tt
+                        break
+                timeline.append(current_task_type)
+                status["timeline"] = timeline
+                status["head_task_type"] = current_task_type
+                _emit_task_type(hooks, current_task_type)
                 _save_status(status)
-                resp = (decision_out or "").strip().lower()[:150]
-                # Em erro/timeout/vazio: forçar renovação para não repetir a mesma abordagem
-                if decision_ret != 0 or not resp or "timeout" in resp or "erro" in resp:
-                    need_update = True
-                    if hooks and hooks.log:
-                        hooks.log("⚠️ Decisão falhou/timeout — forçando nova estratégia.")
-                else:
-                    need_update = bool(decision_out) and (
-                        "decisão: sim" in resp or ("sim" in resp and "decisão: não" not in resp)
-                    )
-
-                if need_update and budget_left > 0:
-                    strategy_prompt = f"""Gere um markdown curto (5-7 linhas) com estratégia CONCRETA e DIFERENTE da anterior.
-Pode incluir: priorizar arquivos, ajustar testes, corrigir código, ou adicionar funcionalidades. Seja específico.
-
-Status:
-{_status_context(status, budget)}
-
-Saída dos testes:
----
-{out[:1200]}
----
-
-Gere APENAS o markdown da estratégia."""
-
-                    if hooks and hooks.log:
-                        hooks.log("🔄 Renovando estratégia (Qwen)...")
-                    strategy_out, _ = _qwen(
-                        strategy_prompt, cwd=cwd, timeout=min(120, qwen_timeout_sec),
-                        qwen_start_cb=hooks.qwen_start if hooks else None,
-                        qwen_result_cb=hooks.qwen_result if hooks else None,
-                    )
-                    strategy_md = strategy_out.strip()[:2000] if strategy_out else ""
-                    status["repair_strategy_md"] = strategy_md
-                    _save_status(status)
-                    used_total += 1  # renovação de estratégia consome orçamento
-                    budget_left -= 1
-                    if hooks and hooks.budget_update:
-                        hooks.budget_update(used_total, budget)
-
                 if budget_left <= 0:
                     break
 
+            # Execução com feedback incorporado (nível HEAD + nível atividade)
+            _emit_task_type(hooks, current_task_type)
             ctx = _status_context(status, budget)
             strategy_block = ""
             if status.get("repair_strategy_md"):
@@ -555,25 +549,43 @@ Gere APENAS o markdown da estratégia."""
                 else:
                     strategy_block = f"\n\nEstratégia atual:\n---\n{strat}\n---\n\n"
 
-            if hooks and hooks.log:
-                hooks.log(f"Trabalhando... (iteração {attempt + 1}/{max_fix_attempts}) — testes, análise, correções ou novas funcionalidades")
-            prompt = f"""O projeto falha nos testes. Sua tarefa: analise a falha, corrija o código, ajuste testes ou adicione funcionalidades conforme necessário.
+            task_desc = TASK_DESCRIPTIONS.get(
+                current_task_type,
+                "analise a falha e execute a correção necessária",
+            )
 
-Contexto:
-{ctx}
+            feedback_block = f"""Saída dos testes (erro/traceback):
+---
+{out[:2000]}
+---
 {strategy_block}
-Saída dos testes (erro/traceback):
+Última execução (output anterior):
 ---
-{out[:2800]}
+{last_execution_output[:600]}
 ---
-{hint}
-CWD: {cwd}. Faça alterações concretas. Não repita abordagens que já falharam."""
-            _, ret = _qwen(
-                prompt, cwd=cwd, timeout=qwen_timeout_sec,
+{hint}"""
+
+            qwen_content = status.get("qwen_md", "")[:4000]
+            prompt = TASK_EXECUTION_PROMPT.format(
+                task_type=current_task_type,
+                task_description=task_desc,
+                context=ctx + strategy_block,
+                qwen_content=qwen_content,
+                feedback=feedback_block,
+                cwd=cwd,
+            )
+
+            if hooks and hooks.log:
+                hooks.log(f"▶ Executando tarefa [{current_task_type}] (iteração {attempt + 1})")
+            exec_out, ret = _qwen(
+                prompt,
+                cwd=cwd,
+                timeout=qwen_timeout_sec,
                 qwen_start_cb=hooks.qwen_start if hooks else None,
                 qwen_result_cb=hooks.qwen_result if hooks else None,
             )
-            used_total += 1  # iteração de trabalho consome orçamento
+            last_execution_output = exec_out or ""
+            used_total += 1
             budget_left -= 1
             if hooks and hooks.budget_update:
                 hooks.budget_update(used_total, budget)
@@ -626,6 +638,9 @@ def _stdio_hooks(hint_timeout_sec: int = 15) -> HildaHooks:
     def qwen_result(preview: str, output: str, retcode: int) -> None:
         write_line({"t": "qwen_result", "preview": preview, "output": output, "retcode": retcode})
 
+    def task_type(tipo: str) -> None:
+        write_line({"t": "task_type", "task_type": tipo})
+
     def get_hint() -> Optional[str]:
         write_line({"t": "request_hint"})
         try:
@@ -636,7 +651,14 @@ def _stdio_hooks(hint_timeout_sec: int = 15) -> HildaHooks:
         except Exception:
             return None
 
-    return HildaHooks(log=log, qwen_start=qwen_start, budget_update=budget_update, qwen_result=qwen_result, get_hint=get_hint)
+    return HildaHooks(
+        log=log,
+        qwen_start=qwen_start,
+        budget_update=budget_update,
+        qwen_result=qwen_result,
+        task_type=task_type,
+        get_hint=get_hint,
+    )
 
 
 def main():

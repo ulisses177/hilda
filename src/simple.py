@@ -53,15 +53,20 @@ def main() -> None:
         cmd.append("-f")
     cmd.append("--tui")
 
+    proc_env = {
+        **os.environ,
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONPATH": os.pathsep.join([str(ROOT_DIR), os.environ.get("PYTHONPATH", "")]),
+    }
     proc = subprocess.Popen(
         cmd,
-        cwd=str(ROOT_DIR),
+        cwd=str(cwd),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
-        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        env=proc_env,
     )
 
     console = Console()
@@ -83,6 +88,10 @@ def main() -> None:
             used = obj.get("used", 0)
             total = obj.get("total", args.budget)
             console.print(f"[dim]Orçamento: {used}/{total}[/dim]")
+        elif t == "task_type":
+            tt = obj.get("task_type", "")
+            if tt:
+                console.print(f"[dim]Tarefa: {tt}[/dim]")
         elif t == "qwen_result":
             rc = obj.get("retcode", -1)
             ok = "[green]✓[/green]" if rc == 0 else "[red]✗[/red]"

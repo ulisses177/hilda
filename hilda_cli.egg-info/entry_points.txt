@@ -1,0 +1,2 @@
+[console_scripts]
+hilda-cli = src.tui:main

@@ -10,23 +10,38 @@ Agente generalista de código que trabalha a partir de especificações de proje
 
 ## Instalação
 
+**Opção 1 — pip install (recomendado)**  
+Na pasta do projeto (onde está o `pyproject.toml`):
+
 ```bash
-cd HILDA_standalone
-pip install -r requirements.txt
+pip install -e .
 ```
+
+Isso instala o comando **`hilda-cli`** no terminal. Você pode executar de qualquer pasta.
+
+**Opção 2 — sem instalar**  
+Requer `pip install -r requirements.txt` e execução com `python -m src` a partir da pasta do repositório ou com `PYTHONPATH` apontando para ela.
 
 ## Uso
 
-Execute a partir da pasta **raiz do projeto** em que você quer trabalhar (onde está o código e as specs):
+Com **hilda-cli** (após `pip install -e .`), execute na pasta do **projeto alvo** (onde estão as specs e o código):
 
 ```bash
-python -m src -s ESPECIFICACAO.md -c . -n 50
+cd /caminho/do/seu/projeto
+hilda-cli -s ESPECIFICACAO.md -c . -n 50
 ```
 
-Ou, se o pacote `src` estiver em outro lugar, adicione ao `PYTHONPATH`:
+Ou de qualquer pasta, indicando specs e diretório de trabalho:
 
 ```bash
-PYTHONPATH=/caminho/para/HILDA_standalone python -m src -s ESPECIFICACAO.md -c /projeto/alvo -n 50
+hilda-cli -s /caminho/para/ESPECIFICACAO.md -c /caminho/do/projeto -n 50
+```
+
+Sem pip install (modo desenvolvimento):
+
+```bash
+cd HILDA_standalone
+python -m src -s ESPECIFICACAO.md -c . -n 50
 ```
 
 ### Opções principais
@@ -56,12 +71,16 @@ python -m src -s ESPECIFICACAO.md -c . -f
 python -m src -s ESPECIFICACAO.md -c . --simple
 ```
 
-## Fluxo do agente
+## Fluxo do agente (modelo HEAD/TIMELINE)
 
 1. **Carrega especificações** — Concatena e normaliza os arquivos passados em `-s`.
-2. **Gera plano** — Usa Qwen para criar um plano de tarefas estruturado.
-3. **Loop iterativo** — Implementa, testa e corrige seguindo o plano, com orçamento limitado.
-4. **Human-in-the-loop** — Na TUI, você pode enviar dicas em tempo real; o agente as incorpora nos próximos prompts.
+2. **Primeira chamada Qwen** — Gera **QWEN.md** (orientações para o agente) e **PLANO_HILDA.md** (tarefas numeradas).
+3. **HEAD em planejamento** — Tipo de tarefa inicial.
+4. **HEAD em criação** — Cria componentes base conforme o plano.
+5. **Loop iterativo** — O Qwen escolhe o próximo tipo de tarefa (planejamento, criação, edição, testes, deleção, refatoração) e executa com **feedback** dos passos anteriores.
+6. **Human-in-the-loop** — Na TUI, você pode enviar dicas em tempo real; o agente as incorpora nos próximos prompts.
+
+A TUI exibe o **tipo de tarefa atual** (HEAD) na barra de status.
 
 ## Estrutura de pastas
 
@@ -69,15 +88,20 @@ python -m src -s ESPECIFICACAO.md -c . --simple
 HILDA_standalone/
 ├── src/
 │   ├── __init__.py
-│   ├── __main__.py   # python -m src
-│   ├── loop.py       # Lógica principal do agente
-│   ├── simple.py     # Interface Rich
-│   └── tui.py        # Interface Textual (TUI)
+│   ├── __main__.py      # python -m src
+│   ├── loop.py          # Lógica principal do agente
+│   ├── prompts.py       # Carrega prompts do JSON (i18n)
+│   ├── prompts_data/    # Prompts em JSON (PT-BR por padrão)
+│   │   ├── prompts_pt_BR.json
+│   │   └── README.md    # Como adicionar novos idiomas
+│   ├── simple.py        # Interface Rich
+│   └── tui.py           # Interface Textual (TUI)
 ├── requirements.txt
+├── ATUALIZACAO.md       # Especificação do modelo HEAD/TIMELINE
 └── README.md
 ```
 
-O projeto alvo (`-c`) recebe uma pasta `.hilda` com arquivos de sessão, logs e status.
+O projeto alvo (`-c`) recebe: pasta `.hilda` (sessão, logs, status), **QWEN.md** (orientações do agente) e **PLANO_HILDA.md** (plano de tarefas).
 
 ## Licença
 

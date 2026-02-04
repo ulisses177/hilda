@@ -1,0 +1,16 @@
+README.md
+pyproject.toml
+hilda_cli.egg-info/PKG-INFO
+hilda_cli.egg-info/SOURCES.txt
+hilda_cli.egg-info/dependency_links.txt
+hilda_cli.egg-info/entry_points.txt
+hilda_cli.egg-info/requires.txt
+hilda_cli.egg-info/top_level.txt
+src/__init__.py
+src/__main__.py
+src/loop.py
+src/prompts.py
+src/simple.py
+src/tui.py
+src/prompts_data/README.md
+src/prompts_data/prompts_pt_BR.json

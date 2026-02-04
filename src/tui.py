@@ -108,6 +108,7 @@ if HAS_TEXTUAL:
             self._fresh = fresh
             self._budget_used = 0
             self._status_message = ""
+            self._task_type = ""  # HEAD: tipo de tarefa atual (planejamento, criacao, edicao, etc.)
             self._hint_queue: queue.Queue[str | None] = queue.Queue()
             self._waiting_for_hint = threading.Event()
             self._accumulated_hints: list[str] = []
@@ -201,6 +202,8 @@ if HAS_TEXTUAL:
                 processed += 1
                 if msg[0] == "log":
                     self._append_log(msg[1])
+                elif msg[0] == "task_type":
+                    self._update_task_type(msg[1])
                 elif msg[0] == "qwen_result":
                     self._append_qwen_result(msg[1], msg[2], msg[3], msg[4])
                 elif msg[0] == "budget":
@@ -244,15 +247,22 @@ if HAS_TEXTUAL:
             if self._fresh:
                 cmd.append("-f")
             cmd.append("--tui")
-            _elog(f"Popen cmd={cmd} cwd={ROOT_DIR}", log_dir=self._hilda_dir)
+            # Rodar subprocess no diretório do projeto do usuário; PYTHONPATH garante
+            # que "src" seja encontrado (instalado ou desenvolvimento).
+            proc_cwd = str(self.cwd)
+            proc_env = {
+                **os.environ,
+                "PYTHONUNBUFFERED": "1",
+                "PYTHONPATH": os.pathsep.join([str(ROOT_DIR), os.environ.get("PYTHONPATH", "")]),
+            }
+            _elog(f"Popen cmd={cmd} cwd={proc_cwd}", log_dir=self._hilda_dir)
 
             try:
                 stderr_path = self._hilda_dir / "subprocess_stderr.log"
                 self._subprocess_stderr_file = open(stderr_path, "w", encoding="utf-8")
-                proc_env = {**os.environ, "PYTHONUNBUFFERED": "1"}
                 self._agent_process = subprocess.Popen(
                     cmd,
-                    cwd=str(ROOT_DIR),
+                    cwd=proc_cwd,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=self._subprocess_stderr_file,
@@ -287,6 +297,8 @@ if HAS_TEXTUAL:
                             self._ui_queue.put(("log", obj.get("m", "")))
                         elif t == "budget":
                             self._ui_queue.put(("budget", obj.get("used", 0), obj.get("total", 0)))
+                        elif t == "task_type":
+                            self._ui_queue.put(("task_type", obj.get("task_type", "")))
                         elif t == "qwen_result":
                             st = "✅" if obj.get("retcode") == 0 else "❌"
                             self._ui_queue.put(("qwen_result", obj.get("preview", ""), obj.get("output", ""), obj.get("retcode", -1), st))
@@ -361,11 +373,17 @@ if HAS_TEXTUAL:
             self._budget_used = used
             self._refresh_status_bar()
 
+        def _update_task_type(self, task_type: str) -> None:
+            self._task_type = task_type or ""
+            self._refresh_status_bar()
+
         def _refresh_status_bar(self) -> None:
             try:
                 sb = self.query_one("#status-bar", Static)
                 total = self.budget
                 msg = f"Orçamento: {self._budget_used}/{total}"
+                if self._task_type:
+                    msg += f" | Tarefa: {self._task_type}"
                 if self._status_message:
                     msg += f" | {self._status_message}"
                 sb.update(msg)
